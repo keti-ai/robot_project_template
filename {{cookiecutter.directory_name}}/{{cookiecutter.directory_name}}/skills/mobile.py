@@ -1,9 +1,9 @@
-from utils import run_parallel_check, exception_handler, get_env_specs
-from skills.arm import movej
-from skills.head import moveh
-from skills.lift import lift
-from configs.tasks import RobotParam, ENV
-from utils import update_dict
+from carerobotapp.utils import run_parallel_check, exception_handler, get_env_specs
+from carerobotapp.skills.arm import movej
+from carerobotapp.skills.head import moveh
+from carerobotapp.skills.lift import lift
+from carerobotapp.configs.tasks import RobotParam, ENV
+from pyconnect.utils import update_dict
 import numpy as np
 
 def check_current_loc(node, loc):
@@ -133,7 +133,7 @@ def move(node, **kwargs):
             return ret
     # lift down, moving 
     else:
-        ret = movej(node=node, inputs='fold', mode='front')
+        ret = movej(node=node, inputs='fold', mode=robot_mode)
         if not ret['isdone']:
             return ret
         
@@ -146,19 +146,19 @@ def move(node, **kwargs):
         ]) ['isdone']:
             raise  Exception('moveh/lift/moveb failed ...')
     
-    ret = moveh(node=node, ry='straight', rz=robot_mode, wait=True)
-    if not ret['isdone']:
-        return ret
+    # ret = moveh(node=node, ry='straight', rz=robot_mode, wait=True)
+    # if not ret['isdone']:
+    #     return ret
     
     ret = run_parallel_check(funcs=[
-        # lambda : moveh(node=node, ry='straight', rz=robot_mode, wait=True),
+        lambda : moveh(node=node, ry='straight', rz=robot_mode, wait=True),
         lambda : lift(node=node, inputs='home', mode=robot_mode, wait=True),
         lambda : movej(node=node, inputs='fold', mode=robot_mode, wait=True)
     ])
     if not ret['isdone']:
         return ret
     
-    return {'isdone': True, 'robot_mode':robot_mode}
+    return {'isdone': True, 'robot_mode':robot_mode, 'handle': env.get('handle', None)}
 
 @exception_handler
 def move_left(node, **kwargs):

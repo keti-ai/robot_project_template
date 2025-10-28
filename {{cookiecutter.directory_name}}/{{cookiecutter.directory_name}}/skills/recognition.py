@@ -2,18 +2,57 @@
 from pyconnect.utils import dict2str, data_info, Timer, run_parallel, update_dict
 from pyconnect.ros.utils import exception_handler
 import numpy as np, time, cv2, os
-from pyinterfaces.utils import visualize_pred
+from pyinterfaces.utils import visualize_pred, show_box_on_rgb
 from pyinterfaces.grasppose import GraspGroup
 
-from configs.tasks import DETECTOR_SERVERS, FIND_CONFIGS, FIND2_CONFIGS, TRACK_CONFIGS, OBJECT_LYING, APPROACH_CONFIGS, RobotParam, DEVICE_CLIENT_CONFIGS
-from skills.calibrattion import Head2BaseCalibration
-from utils import init_detect_client, exception_handler, get_robot_mode
-from skills.head import moveh
-from skills.mobile import move
+from carerobotapp.configs.tasks import DETECTOR_SERVERS, FIND_CONFIGS, FIND2_CONFIGS, TRACK_CONFIGS, OBJECT_LYING, TOOL_LENGHT
+from carerobotapp.configs.tasks import  APPROACH_CONFIGS, RobotParam, DEVICE_CLIENT_CONFIGS, STANDING_OBJ_NAMES, LYING_OBJ_NAMES, HAVING_HANDLE_OBJ_NAMES
+from carerobotapp.skills.calibrattion import Head2BaseCalibration
+from carerobotapp.utils import init_detect_client, exception_handler, get_robot_mode
+from carerobotapp.skills.head import moveh
+from carerobotapp.skills.mobile import move
 
 detect_clients = {k:init_detect_client(v) for k, v in DETECTOR_SERVERS.items()}
 
 calib = Head2BaseCalibration()
+
+def obj_laid(obj_name, noraml_yz, horizon_plan_yz):
+    for el in STANDING_OBJ_NAMES:
+        if el in obj_name:
+            return False
+    for el in LYING_OBJ_NAMES:
+        if el in obj_name:
+            return True
+    return abs(np.dot(noraml_yz, horizon_plan_yz))>0.5
+
+def mass_percentages(obj_name, mask, box, obj_laid):
+    
+    if obj_laid:
+        return 50, 50
+    
+    having_handle = False
+    for el in HAVING_HANDLE_OBJ_NAMES:
+        if el in obj_name:
+            having_handle=True
+            break
+    if not having_handle:
+        return 50, 50
+    
+    x0, y0, x1, y1 = box
+    xc = (x0+x1)//2
+    mask_left = mask[:, x0: xc]
+    left_percent = round(np.sum(mask_left)/np.sum(mask)*100,2)
+    return left_percent, 100-left_percent
+    
+    
+def publish_image(node, rgb):
+    for _ in range(10):
+        node.agents['find_result'].send(rgb)
+
+def log_result_data(node, data):
+    node.agents['find_result'].log_msg(data)
+    
+    
 
 @exception_handler
 def detect(node, **kwargs):
@@ -34,11 +73,14 @@ def detect(node, **kwargs):
         - KeyError: If agent data or 'inputs' format is invalid.
     """
     inp = kwargs.pop('inputs', None)
+    keep_orientation = kwargs.pop('keep_orientation', False)
     obj_names = kwargs.pop('obj_names', None)
+    deeper = kwargs.pop('deeper', False)
     if inp is None and obj_names is None:
         raise Exception(f'obj_names : {obj_names}, inputs:{inp}')
     if obj_names is None:
         obj_names = [el.strip() for el in inp.split(',')]
+    kwargs['caption'] = '. '.join(obj_names)
     
     agents = node.agents
     camera =  kwargs.pop('camera', FIND_CONFIGS['camera'])
@@ -82,10 +124,13 @@ def detect(node, **kwargs):
 
     
     # detect
-    ins = detect_clients['vlms'].send(update_dict({'rgb': rgb, 'caption': '. '.join(obj_names)}, detect_params))
+    kwargs['rgb'] = rgb
+    ins = detect_clients['vlms'].send(update_dict(detect_params, kwargs))
     if ins is None:
         raise Exception(f'detected ins: {data_info(ins)} ...')
-    
+    rgb_out = visualize_pred(rgb=rgb, pred=ins)
+    publish_image(node=node, rgb=rgb_out)
+    log_result_data(node=node, data={'rgb': rgb, 'depth': depth, 'out': rgb_out})
     
     ins.normal_vectors = ins.get_cluster_normalvectors(depth=depth, cam_params=cam_params, weights=[[0,0],[1,1],[1,1]])
     ins.min_depths = ins.get_cluster_depths(depth=depth, mode='min')
@@ -99,11 +144,6 @@ def detect(node, **kwargs):
                     xc, yc, obj_depth,head_state['current_ry'], head_state['current_rz'])[:3]
         ins.poses_3d = ins.get_cluster_calibrated_3d(depth=depth, calib_func=calib_func, cluster_depths=ins.median_depths)
     
-    rgb_out = visualize_pred(rgb=rgb, pred=ins)
-
-    for _ in range(10):
-        node.agents['find_result'].send(rgb_out)
-    
     wrist_angle_rad= RobotParam.approach_wrist_angle*np.pi/180
     horizon_plan_yz = np.array([-np.cos(wrist_angle_rad), -np.sin(wrist_angle_rad)])
     
@@ -116,19 +156,24 @@ def detect(node, **kwargs):
         v_yz = v[1:]
         v_yz = v_yz / np.linalg.norm(v_yz)
         out[obj_name]['loc_3d'] = ins.locs_3d[obj_name]
+        out[obj_name]['box'] = ins.label_clusters[obj_name].boxes[0,:]
         out[obj_name]['normal_vector_yz'] = v_yz
         out[obj_name]['horizon_plan_yz'] = horizon_plan_yz
-        out[obj_name]['islying'] = abs(np.dot(v_yz, horizon_plan_yz))>0.5
-        out[obj_name]['depths'] = [ins.min_depths[obj_name], ins.median_depths[obj_name], ins.bound_depths[obj_name]]
+        out[obj_name]['islying'] = obj_laid(obj_name, v_yz, horizon_plan_yz)
+        # out[obj_name]['depths'] = [ins.min_depths[obj_name], ins.median_depths[obj_name], ins.bound_depths[obj_name]]
         out[obj_name]['depths'] = {'obj_min': ins.min_depths[obj_name], 'obj_median': ins.median_depths[obj_name], 'bound': ins.bound_depths[obj_name]}
+        out[obj_name]['depths'] = {k: None if v is None else v-TOOL_LENGHT for k,v in out[obj_name]['depths'].items()}
+        
+        try:
+            out[obj_name]['mass_percents'] = mass_percentages(obj_name, ins.label_clusters[obj_name].masks[0],out[obj_name]['box'], out[obj_name]['islying'])
+        except:
+            out[obj_name]['mass_percents'] =  [50, 50]
         
         if 'grasp' in detector:
-            tool_length=215
             
             # estimate x,y
             gg = ins.graspposes[obj_name]
-            # x,y,z = gg.centers_3d(depth=depth, cam_params=cam_params)[0,...]
-            # y -= 65
+            # x,y = gg.centers_3d(depth=depth, cam_params=cam_params)[0,:2]
             x,y = ins.locs_3d[obj_name][:2]
             y -= 65
 
@@ -136,15 +181,20 @@ def detect(node, **kwargs):
             rx = abs(90 + rx)
             to_pick_lying_obj = rx>40
             # estimate z
-            out[obj_name]['depths'] = {k:v-tool_length for k,v in out[obj_name]['depths'].items()}
             v0, v1 = out[obj_name]['depths']['obj_median'], out[obj_name]['depths']['bound']
-            out[obj_name]['depths']['final'] = (v0 + v1)/2. if to_pick_lying_obj else out[obj_name]['depths']['obj_median'] + 40
+            # out[obj_name]['depths']['final'] = (v0 + v1)/2 if to_pick_lying_obj else v0 + 60
+            
+            alpha = 0.99 if deeper else 0.5
+            out[obj_name]['depths']['final'] = v0 + min(((1-alpha)*v0 + alpha*v1) - v0, 60)
             z = out[obj_name]['depths']['final']
 
             # estimate theta and width
             
 
-            theta = gg.inplane_thetas[(0,0)]*180/np.pi if to_pick_lying_obj else 0      # set picking angle to 0 for standing obj
+            # theta0 = gg.inplane_thetas[(0,0)]*180/np.pi if to_pick_lying_obj else 0      # set picking angle to 0 for standing obj
+            theta = gg.inplane_thetas[(0,0)]*180/np.pi
+            if not keep_orientation and not to_pick_lying_obj:
+                theta=0
             width = float(gg.widths(depth=depth, cam_params=cam_params)[0,...])
             
         
@@ -181,7 +231,7 @@ def find_once(**kwargs):
         ret = move(node=node, inputs=loc)
         if not ret['isdone']:
             return ret
-        robot_mode = ret['robot_mode']
+        robot_mode = ret['robot_mode']        
     else:
         robot_mode = get_robot_mode(node=node)
     robot_mode = kwargs.pop('mode',robot_mode)
@@ -243,11 +293,50 @@ def find(node, **kwargs):
 def find_arm(node, **kwargs):
     kwargs['detector'] = kwargs.get('detector', "groundedsam_grasp")
     kwargs['camera'] = kwargs.get('camera', "rs_raw")
-    # kwargs['once'] = kwargs.get('once', True)
-    kwargs['dmin'] = kwargs.get('dmin', 50)
-    kwargs['dmax'] = kwargs.get('dmax', 300)
+    
+    to_find_handle = 'handle' in kwargs.get('inputs', '')
+    kwargs['dmin'] = kwargs.get('dmin', 20)
+    kwargs['dmax'] = kwargs.get('dmax', 200 if to_find_handle else 400)
+    
+    if to_find_handle:
+        kwargs['text_threshold'] = kwargs.pop('text_threshold', 0.1)
+        kwargs['box_threshold'] = kwargs.pop('box_threshold', 0.1)
     
     return detect(node=node, **kwargs)
+
+
+
+@exception_handler
+def grasp_succeed_v1(node, **kwargs):
+    inp = kwargs.get('inputs', "item")
+    kwargs['inputs'] = inp
+    kwargs['detector'] = kwargs.get('detector', "groundingdino")
+    kwargs['camera'] = kwargs.get('camera', "rs_raw")
+    kwargs['dmin'] = kwargs.get('dmin', 50)
+    kwargs['dmax'] = kwargs.get('dmax', 300)
+    kwargs['crop_roi'] = kwargs.get('crop_roi', [400, 350, 1000, 600])
+    
+    ret = detect(node=node, **kwargs)
+    if not ret['isdone']:
+        return ret
+    
+    obj_depth = ret['ins'][inp]['depths']['obj_median']
+    ret['isdone'] = -100<obj_depth<20
+    return ret
+
+@exception_handler
+def grasp_succeed(node, **kwargs):
+    x0, y0, x1, y1 = kwargs.get('crop_roi', [650, 480, 710, 520])
+    data = node.agents['rs_raw'].get()
+    rgb, depth = data['rgb'], data['depth']
+    
+    #visualize
+    rgb_out = show_box_on_rgb(rgb=rgb, box=[x0 , y0, x1, y1], thick=2)
+    publish_image(node=node, rgb=rgb_out)
+    
+    #
+    obj_depth = np.median(depth[y0:y1, x0:x1]) - 215
+    return  {'isdone':-250<obj_depth<20, 'obj_depth': obj_depth}
     
 
 def test_detector(node, data, show_mode='', device_mode='', camera=FIND_CONFIGS['camera'], detector='groundedsam', **kwargs):

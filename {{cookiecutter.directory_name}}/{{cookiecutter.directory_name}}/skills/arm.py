@@ -1,7 +1,7 @@
-from  utils import exception_handler
+from  carerobotapp.utils import exception_handler
 from pyconnect.utils import update_dict, data_info
-from configs.tasks import RobotParam
-from utils import get_robot_mode, get_dtool_next_state, tool_dz_to_target_z
+from carerobotapp.configs.tasks import RobotParam, DMOVE_RANGE
+from carerobotapp.utils import get_robot_mode, get_dtool_next_state, tool_dz_to_target_z
 import numpy as np
 
 
@@ -80,6 +80,8 @@ def movej(**kwargs):
             inputs['angles'] = RobotParam.arm_ready_open[robot_mode]
         elif angles=='approach_lying':
             inputs['angles'] = RobotParam.arm_lying_approach_pose[robot_mode]
+        elif angles=='withdraw':
+            inputs['angles'] = RobotParam.arm_withdraw[robot_mode]
         # elif angles=='afterpick':
         #     inputs['angles'] = RobotParam.arm_afterpick[data.pop('mode', 'front')]
         elif 'pose' in angles:

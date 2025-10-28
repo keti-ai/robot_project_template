@@ -1,5 +1,5 @@
-from  utils import exception_handler
-from configs.tasks import RobotParam
+from  carerobotapp.utils import exception_handler
+from carerobotapp.configs.tasks import RobotParam
 import numpy as np
 
 
